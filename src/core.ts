@@ -45,6 +45,14 @@ export interface RequestOptions {
   maxRetries?: number;
   /** Extra headers for this request. */
   headers?: Record<string, string>;
+  /**
+   * Sent as the `Idempotency-Key` header (1-255 printable ASCII characters; a UUID per logical
+   * operation works well). On the POST endpoints that accept it (verify, find, enrichment, bulk
+   * jobs, list and lead creation, webhook subscriptions) the same key and body within 24 hours
+   * get the first answer back: no second charge, job, list or webhook. Such a call is then also
+   * retried after a network error or timeout.
+   */
+  idempotencyKey?: string;
 }
 
 export interface RateLimitInfo {
@@ -77,6 +85,11 @@ export interface RequestSpec {
    * Every request is retried on 429, 500 and 503, where the API did no work and charged nothing.
    */
   idempotent: boolean;
+  /**
+   * The endpoint honours the `Idempotency-Key` header. A call made with a key is then safe to
+   * retry after an unknown outcome too (the API replays the first answer).
+   */
+  acceptsIdempotencyKey?: boolean;
 }
 
 export interface RawResponse {
@@ -147,6 +160,8 @@ export function shouldRetry(i: RetryInput): boolean {
   if (i.bodyRetryable === false) return false;
   if (i.status === undefined) return i.idempotent;
   if (i.status === 429 || i.status === 500 || i.status === 503) return true;
+  // 409 IDEMPOTENCY_REQUEST_IN_PROGRESS: the first call with this Idempotency-Key is still running.
+  if (i.status === 409) return i.bodyRetryable === true;
   if (i.status === 408 || i.status === 502 || i.status === 504) return i.idempotent;
   return false;
 }
@@ -285,6 +300,9 @@ export class HttpClient {
       ...(opts.headers ?? {}),
       'x-api-key': this.#apiKey,
     };
+    const idempotencyKey = opts.idempotencyKey?.trim();
+    if (idempotencyKey) headers['idempotency-key'] = idempotencyKey;
+    const idempotent = spec.idempotent || Boolean(idempotencyKey && spec.acceptsIdempotencyKey);
     let payload: string | undefined;
     if (spec.body !== undefined) {
       headers['content-type'] = 'application/json';
@@ -316,7 +334,7 @@ export class HttpClient {
         attempt < maxRetries &&
         shouldRetry({
           status: error.status ?? undefined,
-          idempotent: spec.idempotent,
+          idempotent,
           retryAfter: error.retryAfter,
           bodyRetryable,
           maxRetryDelayMs: this.maxRetryDelayMs,

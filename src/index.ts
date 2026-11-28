@@ -1,7 +1,7 @@
 import { Skrap } from './client';
 
 export { Skrap };
-export type { WaitForRefinementOptions } from './client';
+export type { FindEmailOptions, WaitForRefinementOptions } from './client';
 export {
   DEFAULT_BASE_URL,
   DEFAULT_MAX_RETRIES,
@@ -32,6 +32,6 @@ export {
   verifyWebhookSignature,
   type VerifyWebhookOptions,
 } from './webhooks';
-export type { AccountResource, Bulk, Enrich, Lists, Tasks, Webhooks } from './resources';
+export type { AccountResource, Bulk, Enrich, Lists, Search, Tasks, Usage, Webhooks } from './resources';
 export * from './types';
 export { VERSION } from './version';
