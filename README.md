@@ -1,6 +1,6 @@
 # Skrap.ai Node.js SDK
 
-The official Node.js and TypeScript library for the [Skrap.ai API](https://skrap.ai/docs/api). Use it to verify email addresses, find work emails, enrich people and companies, run bulk jobs, manage lists and receive webhooks.
+The official Node.js and TypeScript library for the [Skrap.ai API](https://skrap.ai/docs/api). Use it to verify email addresses, find work emails, search a company domain, search leads and companies, enrich people and companies, run bulk jobs, manage lists, read your usage and receive webhooks.
 
 - TypeScript types for every request and response
 - No runtime dependencies (uses the global `fetch` of Node.js 18+)
@@ -14,7 +14,7 @@ The official Node.js and TypeScript library for the [Skrap.ai API](https://skrap
 npm install skrap-ai
 ```
 
-Requires Node.js 18 or later. You need an API key: create one in the app under **Settings → API keys & MCP** (paid plans).
+Requires Node.js 18 or later. You need an API key: create one in the app under **Settings → API keys & MCP**.
 
 ## Quick start
 
@@ -62,7 +62,18 @@ await skrap.verifyEmail('jane@example.com', {
   timeoutMs: 30_000,
   maxRetries: 0,
   headers: { 'x-my-trace': 'abc' },
+  idempotencyKey: 'a-new-uuid-per-operation', // POSTs that create or charge: see "Idempotent retries"
 });
+```
+
+## Test without spending credits
+
+Addresses at `sandbox.skrap.ai` are answered from fixed rules: no live check runs, nothing is charged, and every answer carries `sandbox: true`. For example `valid@sandbox.skrap.ai`, `invalid@`, `risky@`, `role@`, `disposable@`, `unknown@` and `retry@` (unknown, `retryable: true`) for verify; last name `Valid`, `Risky` or `Unknown` at the domain `sandbox.skrap.ai` for find; and `sandbox.skrap.ai` as the company in domain search and in the company enrichment calls. See the [sandbox docs](https://skrap.ai/docs#sandbox).
+
+```ts
+const r = await skrap.verifyEmail('risky@sandbox.skrap.ai');
+r.status;  // 'risky'
+r.sandbox; // true
 ```
 
 ## Credits
@@ -83,6 +94,7 @@ r.score;       // 95 valid, 10-70 risky, 0 invalid, null unknown
 r.checks;      // { syntax, mxFound, smtp, catchAll, disposable, roleAccount, freeProvider }
 r.riskReasons; // risky only: catch_all, catch_all_unconfirmed, role_account, disposable
 r.didYouMean;  // typo hint or null
+r.requestId;   // same as the X-Request-Id header
 ```
 
 ### Find a work email
@@ -95,10 +107,29 @@ const r = await skrap.findEmail({
   lastName: 'Doe',          // or fullName: 'Jane Doe'
   domain: 'example.com',    // or company: 'Example Inc' (+ optional location hint)
 });
+r.email;         // best address, or null
+r.status;        // 'valid' | 'risky' | 'invalid' | 'unknown'
+r.score;         // confidence 0-100, null without an address
+r.catchAll;      // true: catch-all domain (the mailbox cannot be proven)
+r.source;        // mail_server | email_format | best_guess | records | web
 r.emails;        // [{ email, status }]
-r.domainStatus;  // 'valid' | 'risky' | 'invalid' | 'unknown'
+r.domainStatus;  // 'valid' | 'invalid' | 'unknown'
+r.retryable;     // true: unknown for a temporary reason, try again later
 r.requestId;
 ```
+
+A find waits for the final answer, which can take up to about 50 seconds when a mail server is slow. To be answered sooner, give a budget:
+
+```ts
+const r = await skrap.findEmail({ firstName: 'Jane', lastName: 'Doe', domain: 'example.com' }, { budgetMs: 10_000 });
+if (r.deferred) {
+  // Not done within 10 s: status 'unknown', retryable true, not charged.
+  // The find keeps running; the same request again collects its answer.
+  const again = await skrap.findEmail({ firstName: 'Jane', lastName: 'Doe', domain: 'example.com' }, { budgetMs: 10_000 });
+}
+```
+
+The budget is sent as the `x-skrap-budget-ms` header. The API uses at least 3,000 ms, and ignores a budget that is not shorter than its own.
 
 Some mail servers answer slowly. In that case the first answer has `pendingRefinement: true` and is not charged yet. Wait for the final answer like this:
 
@@ -112,6 +143,30 @@ const state = await skrap.getFindRefinement(r.requestId); // { ready, email?, st
 ```
 
 Sometimes a company name matches several companies. Then the answer has `needsCompanyConfirmation: true` and `suggestions: [{ name, domain, employeeCount }]`. Resend with the domain you mean.
+
+### Domain search
+
+`GET /api/v2/domain-search`. A company domain (or name, or LinkedIn company id) in: the company, its email format and one page of 25 people. Costs 1 credit when a company or people come back; nothing found is free, and so is the same page again inside your plan's repeat window.
+
+```ts
+const ds = await skrap.domainSearch({
+  domain: 'example.com',            // or company: 'Example Inc', or companyLinkedinId
+  seniority: ['vp', 'director'],     // c_suite, vp, director, manager, staff
+  department: ['sales'],
+  page: 1,                           // 1-20
+});
+ds.company;          // { name, industry, size, employeeCount, headquarters, ... } or null
+ds.emailFormat;      // { formats: [{ format: '{first}.{last}', share }], evidence, catchAll } or null
+ds.emailFormatInfo;  // when emailFormat is null: { reason, catchAll, likelyFormat }
+ds.people;           // [{ id, name, firstName, lastName, title, location, linkedinUrl }]
+ds.hasMore; ds.total;
+
+// People come without emails. Get one (1 credit for a valid or risky email):
+const person = ds.people[0]!;
+const email = await skrap.search.leadEmail(person.id, { name: person.name, domain: ds.domain! });
+```
+
+`skrap.domainSearch('example.com')` is short for `{ domain: 'example.com' }`.
 
 ### Enrichment
 
@@ -142,9 +197,58 @@ const team = await skrap.enrich.companyContacts({
   page: 1,
 });
 team.people.forEach((x) => console.log(x.fullName, x.title, x.email?.address));
+
+// The best contacts for a role, best match first. 1 credit per person with a verified work email;
+// people without one are returned free (name and title only).
+const dm = await skrap.enrich.decisionMakers({
+  domain: 'example.com',
+  role: 'sales',                      // founder_ceo, sales, marketing, engineering, hr, finance, operations
+  titles: ['Head of Revenue'],        // optional: your own titles first, up to 10
+  country: ['US'],
+  limit: 3,                           // 1-10
+});
+dm.people.forEach((x) => console.log(x.tier, x.title, x.email?.address ?? '(no email)'));
+dm.withEmail; // what you were charged for
 ```
 
 Every enrichment answer carries `creditsCharged` and `requestId`.
+
+### Search leads and companies
+
+The same search as the app. A search costs 0 credits: it uses one of your plan's daily searches. A repeat of a search you already made, and pages 2 and later, are free. Rows come without emails. Use a key with the `search` scope (or full access).
+
+```ts
+const page = await skrap.search.leads({
+  filters: {
+    seniority: { include: ['300', '220'] },                          // VP, director
+    department: { include: ['sales'] },
+    location: { include: [{ id: '101282230', text: 'Germany' }] },  // or a plain name: ['Germany']
+  },
+  page: 1,
+});
+
+// The first answer can be partial while the rest of the page loads.
+let rows = page.results;
+let state = page;
+while (state.status === 'partial' && state.continuationToken) {
+  await new Promise((r) => setTimeout(r, 2000));
+  state = await skrap.search.continuePage(state.continuationToken);
+  rows = [...rows, ...state.results.filter((x) => !rows.some((y) => y.id === x.id))];
+}
+
+// Companies: the same call with searchKind 'company'.
+const companies = await skrap.search.companies({ filters: { company_keywords: { include: ['fintech'] }, year_founded: { min: 2018 } } });
+
+const { definitions, catalog } = await skrap.search.filters();                // every filter and option id (cache it)
+const { suggestions } = await skrap.search.typeahead({ entity: 'company', q: 'stripe' }); // ids for company and place filters
+
+// The work email of a person row: 1 credit for a valid or risky email; not found is free.
+const lead = rows[0]!;
+const e = await skrap.search.leadEmail(lead.id, { name: lead.name, domain: lead.domain });
+if (e.pendingRefinement) await skrap.waitForFindRefinement(e.requestId);
+```
+
+When the day's searches are used up you get a `RateLimitError` with code `QUOTA_EXCEEDED`; `retryAfter` says when the counter resets (00:00 UTC). An expired continuation token throws a `SkrapError` with status 410 and code `CONTINUATION_EXPIRED`: run the search again.
 
 ### Bulk jobs
 
@@ -212,6 +316,30 @@ const me = await skrap.account.get(); // { id, email, plan, credits, team, apiKe
 
 This call is free, so it works well as a connection test.
 
+### Usage
+
+What your keys and your team spent: single requests and bulk jobs, newest first, with the credits each one cost. Free. Use a key with the `account` scope (or full access). Team owners and admins see the whole team; members see their own usage.
+
+```ts
+const page = await skrap.usage.list({
+  from: '2026-11-01',         // YYYY-MM-DD (UTC), ISO timestamp or Date; default: the last 30 days
+  to: '2026-11-14',
+  tool: ['verify', 'find'],    // verify, find, search, enrichment, bulk, bulk-verify, bulk-find, other
+  kind: 'request',             // or 'bulk_job'
+  apiKeyId: 'key-id',          // optional
+  limit: 100,                  // 1-500
+});
+page.items;      // [{ timestamp, endpoint, tool, status, credits, apiKeyName, userEmail, requestId, sandbox, ... }]
+page.totals;     // { credits, requests, bulkJobs } over the whole range
+page.nextCursor; // pass as cursor for the next page
+
+for await (const item of skrap.usage.iterItems({ from: '2026-11-01' })) {
+  console.log(item.timestamp, item.endpoint, item.credits);
+}
+
+const { csv, rows, truncated } = await skrap.usage.export({ from: '2026-11-01', to: '2026-11-14' }); // up to 100,000 rows
+```
+
 ### Webhooks
 
 ```ts
@@ -258,15 +386,15 @@ Every failure throws a `SkrapError`. Specific cases use these subclasses:
 | `ValidationError` | 400 | `VALIDATION_ERROR`, `UNSUPPORTED_EMAIL` |
 | `AuthenticationError` | 401 | `INVALID_API_KEY`, `API_KEY_EXPIRED` |
 | `InsufficientCreditsError` | 402 | `INSUFFICIENT_CREDITS`, `MEMBER_CREDIT_LIMIT`, `OVERAGE_LIMIT`, `OVERAGE_BLOCKED` |
-| `PermissionDeniedError` | 403 | `PLAN_REQUIRED`, `IP_NOT_ALLOWED`, `FEATURE_NOT_AVAILABLE`, `ACCESS_DENIED`, `AUTHORIZATION_ERROR` |
+| `PermissionDeniedError` | 403 | `PLAN_REQUIRED`, `SCOPE_REQUIRED`, `IP_NOT_ALLOWED`, `FEATURE_NOT_AVAILABLE`, `RESULTS_CAP`, `ACCESS_DENIED`, `AUTHORIZATION_ERROR` |
 | `NotFoundError` | 404 | `NOT_FOUND`, `TASK_NOT_FOUND` |
-| `ConflictError` | 409 | (duplicate list or lead) |
-| `RateLimitError` | 429 | `RATE_LIMITED`, `RATE_LIMIT_EXCEEDED`, `ENRICH_DAILY_LIMIT`, `FREE_ENRICH_LIMIT` |
+| `ConflictError` | 409 | `IDEMPOTENCY_KEY_REUSED`, `IDEMPOTENCY_REQUEST_IN_PROGRESS`, (duplicate list or lead) |
+| `RateLimitError` | 429 | `RATE_LIMITED`, `RATE_LIMIT_EXCEEDED`, `QUOTA_EXCEEDED`, `KEY_CREDIT_CAP`, `ENRICH_DAILY_LIMIT`, `DECISION_MAKERS_DAILY_LIMIT`, `FREE_ENRICH_LIMIT` |
 | `ServerError` | 5xx | `INTERNAL_ERROR`, `ENRICH_UNAVAILABLE`, `CREDIT_CONTENTION` |
 | `APIConnectionError` | none | `CONNECTION_ERROR` |
 | `APITimeoutError` | none | `TIMEOUT` |
 
-Other statuses, such as 410 `RESULTS_EXPIRED`, throw the base `SkrapError`.
+Other statuses, such as 410 `RESULTS_EXPIRED` and `CONTINUATION_EXPIRED`, throw the base `SkrapError`.
 
 ```ts
 import { InsufficientCreditsError, RateLimitError, SkrapError } from 'skrap-ai';
@@ -305,6 +433,18 @@ The SDK retries automatically (2 times by default):
 - **Waiting:** the SDK waits the `Retry-After` header (or `retryAfterSec`) when the API sends one. Otherwise it backs off exponentially with jitter, from 0.5 s up to 8 s.
 - **Long waits:** if the API asks to wait longer than `maxRetryDelayMs` (60 s by default), the SDK throws right away with `error.retryAfter` set. This happens with the daily enrichment limit, for example.
 - **No retry:** a response with `retryable: false` is never retried.
+
+### Idempotent retries
+
+Give a POST an `idempotencyKey` and the API remembers its successful answer for 24 hours: the same key with the same body gets that answer again, with no second charge and no second job, list or webhook. The key is sent as the `Idempotency-Key` header (1-255 printable ASCII characters; use a new UUID for each logical operation).
+
+```ts
+import { randomUUID } from 'node:crypto';
+
+const job = await skrap.bulk.verify({ emails }, { idempotencyKey: randomUUID() });
+```
+
+It works on verify, find, the enrichment calls, `bulk.verify`, `bulk.find`, `lists.create`, `lists.addLead` and `webhooks.create`. With a key, the SDK also retries those calls after a network error or timeout, using the same key, and waits out a `409 IDEMPOTENCY_REQUEST_IN_PROGRESS` while the first attempt is still running. The same key with a different body throws a `ConflictError` with code `IDEMPOTENCY_KEY_REUSED`.
 
 Plan rate limits are per key: Free 30, Professional 120 and Enterprise 600 requests a minute.
 
